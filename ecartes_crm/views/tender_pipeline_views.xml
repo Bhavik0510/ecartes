@@ -5,8 +5,10 @@
         <field name="model">tender.pipeline</field>
         <field name="arch" type="xml">
             <search string="Search Tender">
-                <field name="name" string="Tender" filter_domain="['|', '|',  ('partner_id', 'ilike', self), ('email_from', 'ilike', self), ('name', 'ilike', self)]"/>
+                <field name="name" string="Tender" filter_domain="['|', '|', '|', '|', ('partner_id', 'ilike', self), ('email_from', 'ilike', self), ('name', 'ilike', self), ('reference', 'ilike', self), ('tender_id', 'ilike', self)]"/>
                 <field name="partner_id" operator="child_of" string="Customer" filter_domain="['|', ('partner_id', 'ilike', self), ('email_from', 'ilike', self)]"/>
+                <field name="reference" string="Tender Reference"/>
+                <field name="tender_id" string="Tender Id"/>
                 <field name="user_id"/>
                 <field name="team_id"/>
                 <field name="stage_id" domain="[('is_tender_stage', '=', True)]"/>
