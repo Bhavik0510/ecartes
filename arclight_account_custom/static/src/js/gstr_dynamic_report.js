@@ -10,6 +10,7 @@ export class GstrDynamicReport extends Component {
     setup() {
         this.orm = useService("orm");
         this.action = useService("action");
+        this.notification = useService("notification");
         this.dateFromRef = useRef("date_from");
         this.dateToRef = useRef("date_to");
 
@@ -96,6 +97,18 @@ export class GstrDynamicReport extends Component {
         return this.state.tables.find(t => t.sheet_code === this.state.active_tab) || null;
     }
 
+    get nonEmptyTables() {
+        if (!this.state.tables) return [];
+        return this.state.tables.filter(t => t.row_count > 0);
+    }
+
+    get visibleTabTables() {
+        if (!this.state.tables) return [];
+        return this.state.tables.filter(
+            t => t.row_count > 0 || t.sheet_code === this.state.active_tab
+        );
+    }
+
     getFilteredRows(table) {
         if (!table || !table.rows) return [];
         const q = (this.state.search_query || "").toLowerCase().trim();
@@ -132,6 +145,61 @@ export class GstrDynamicReport extends Component {
         return this.state.tables.some(t => t.sheet_code === code);
     }
 
+    _getDocNumberColIndex(table) {
+        if (!table || !table.headers) return -1;
+        const docHeaders = [
+            "bill / reference no.",
+            "revised invoice number",
+            "invoice number",
+            "invoice number of reg recipient",
+            "revised note/refund voucher number",
+            "note/refund voucher number",
+            "note/voucher number",
+            "bill of entry number",
+        ];
+        const lowerHeaders = table.headers.map(h => String(h || "").trim().toLowerCase());
+        for (const target of docHeaders) {
+            const idx = lowerHeaders.indexOf(target);
+            if (idx !== -1) return idx;
+        }
+        return -1;
+    }
+
+    isRowClickable(table, row) {
+        if (!table || !row) return false;
+        if (table.row_move_ids && table.row_move_ids.length > 0) {
+            const idx = table.rows ? table.rows.indexOf(row) : -1;
+            if (idx >= 0 && table.row_move_ids[idx]) return true;
+        }
+        const colIdx = this._getDocNumberColIndex(table);
+        return colIdx !== -1 && Boolean(String(row[colIdx] || "").trim());
+    }
+
+    async onTableRowClick(table, row) {
+        if (!this.isRowClickable(table, row)) return;
+        let moveId = false;
+        if (table.row_move_ids && table.rows) {
+            const idx = table.rows.indexOf(row);
+            if (idx >= 0 && table.row_move_ids[idx]) {
+                moveId = table.row_move_ids[idx];
+            }
+        }
+        try {
+            const action = await this.orm.call(
+                "gstr.dynamic.report",
+                "open_row_record",
+                [this.reportType, table.headers || [], row, this.state.date_from, this.state.date_to, moveId]
+            );
+            if (action) {
+                await this.action.doAction(action);
+            } else {
+                this.notification.add("No matching accounting record found for this row.", { type: "warning" });
+            }
+        } catch (e) {
+            console.error("Error opening GSTR row record", e);
+        }
+    }
+
     isColNumeric(table, colIdx) {
         if (!table || !table.rows || table.rows.length === 0) return false;
         for (const row of table.rows) {
@@ -146,20 +214,38 @@ export class GstrDynamicReport extends Component {
         return false;
     }
 
+    openHsnSheet() {
+        for (const code of ["hsn.b2b", "hsnsum", "hsn"]) {
+            if (this.hasTable(code)) {
+                this.openSheet(code);
+                return;
+            }
+        }
+    }
+
     getSheetCodeForSection(sec) {
         if (!sec) return null;
         if (sec.sheet_code) return sec.sheet_code;
         const title = (sec.section || "").toLowerCase();
+        if (title.includes("b2bur")) return "b2bur";
         if (title.includes("b2b")) return "b2b";
         if (title.includes("b2c(large)") || title.includes("b2cl")) return "b2cl";
         if (title.includes("b2c(small)") || title.includes("b2cs")) return "b2cs";
+        if (title.includes("imps") || title.includes("import of services")) return "imps";
+        if (title.includes("impg") || title.includes("import of goods")) return "impg";
         if (title.includes("export")) return "exp";
+        if (title.includes("cdnur")) return "cdnur";
+        if (title.includes("cdnr")) return "cdnr";
         if (title.includes("registered") && !title.includes("unregistered")) return "cdnr";
         if (title.includes("unregistered")) return "cdnur";
         if (title.includes("nil") || title.includes("exempt")) return "exemp";
         if (title.includes("tax liability") || title.includes("advance received")) return "at";
         if (title.includes("adjustment of advance")) return "atadj";
-        if (title.includes("hsn")) return "hsn.b2b";
+        if (title.includes("hsn")) {
+            if (this.hasTable("hsnsum")) return "hsnsum";
+            if (this.hasTable("hsn.b2b")) return "hsn.b2b";
+            return "hsn";
+        }
         if (title.includes("doc")) return "docs";
         return null;
     }

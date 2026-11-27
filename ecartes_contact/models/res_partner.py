@@ -49,6 +49,35 @@ class ResPartner(models.Model):
     # billing_country = fields.Many2one("res.country","Billing Country" ,required=True)
     # shipping_country = fields.Many2one("res.country","Shipping Country",required=True)
 
+    def _default_company_account(self, company, code, fallback_type):
+        """Return company-scoped account matching code, falling back to account_type."""
+        Account = self.env['account.account']
+        account = Account.search([
+            ('code', '=', code),
+            ('company_ids', 'in', [company.id]),
+        ], limit=1)
+        if not account:
+            account = Account.search([
+                ('account_type', '=', fallback_type),
+                ('deprecated', '=', False),
+                ('company_ids', 'in', [company.id]),
+            ], limit=1)
+        return account
+
+    def _default_company_location(self, company, xml_id=None, domain=None):
+        """Return default stock location for the given company."""
+        if xml_id:
+            loc = self.env.ref(xml_id, raise_if_not_found=False)
+            if loc and loc.company_id in (self.env['res.company'], company):
+                return loc
+        if domain and 'stock.location' in self.env:
+            Location = self.env['stock.location']
+            loc = Location.search(domain + [('company_id', '=', company.id)], limit=1)
+            if not loc:
+                loc = Location.search(domain + [('company_id', '=', False)], limit=1)
+            return loc
+        return self.env['stock.location'] if 'stock.location' in self.env else False
+
     @api.model
     def default_get(self, default_fields):
         values = super().default_get(default_fields)
@@ -56,22 +85,41 @@ class ResPartner(models.Model):
             values['user_id'] = self.env.user.id
 
         company = self.env.company
-        if company and 'Ecartes' in company.name:
+        company_name = company.name or '' if company else ''
+        if company and ('Ecartes' in company_name or 'Salvonic' in company_name):
             if 'property_account_receivable_id' in default_fields:
-                rec_account = self.env['account.account'].search([
-                    ('code', '=', '1024'),
-                    ('company_ids', 'in', [company.id])
-                ], limit=1)
+                rec_account = self._default_company_account(company, '1024', 'asset_receivable')
                 if rec_account:
                     values['property_account_receivable_id'] = rec_account.id
 
             if 'property_account_payable_id' in default_fields:
-                pay_account = self.env['account.account'].search([
-                    ('code', '=', '2022'),
-                    ('company_ids', 'in', [company.id])
-                ], limit=1)
+                pay_account = self._default_company_account(company, '2022', 'liability_payable')
                 if pay_account:
                     values['property_account_payable_id'] = pay_account.id
+
+        if company and 'Salvonic' in company_name:
+            if 'property_stock_customer' in default_fields and not values.get('property_stock_customer'):
+                cust_loc = self._default_company_location(
+                    company, xml_id='stock.stock_location_customers', domain=[('usage', '=', 'customer')]
+                )
+                if cust_loc:
+                    values['property_stock_customer'] = cust_loc.id
+
+            if 'property_stock_supplier' in default_fields and not values.get('property_stock_supplier'):
+                supp_loc = self._default_company_location(
+                    company, xml_id='stock.stock_location_suppliers', domain=[('usage', '=', 'supplier')]
+                )
+                if supp_loc:
+                    values['property_stock_supplier'] = supp_loc.id
+
+            if 'property_stock_subcontractor' in default_fields and not values.get('property_stock_subcontractor'):
+                sub_loc = (
+                    company.subcontracting_location_id
+                    if 'subcontracting_location_id' in company._fields and company.subcontracting_location_id
+                    else self._default_company_location(company, domain=[('is_subcontracting_location', '=', True)])
+                )
+                if sub_loc:
+                    values['property_stock_subcontractor'] = sub_loc.id
 
         return values
 

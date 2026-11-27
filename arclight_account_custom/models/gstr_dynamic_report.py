@@ -219,9 +219,11 @@ class GstrDynamicReport(models.TransientModel):
         current_headers = []
         current_rows = []
 
-        def save_table():
+        def save_table(allow_empty=False):
             nonlocal current_title, current_headers, current_rows
-            if current_rows and (current_headers or any(len(r) > 1 for r in current_rows)):
+            has_data = current_rows and (current_headers or any(len(r) > 1 for r in current_rows))
+            has_headers_only = allow_empty and not current_rows and current_headers
+            if has_data or has_headers_only:
                 formatted_rows = []
                 for r in current_rows:
                     fmt_r = []
@@ -284,8 +286,8 @@ class GstrDynamicReport(models.TransientModel):
             current_rows.append(row)
             i += 1
 
-        if current_rows:
-            save_table()
+        if current_rows or (report_type == 'gstr2' and current_headers):
+            save_table(allow_empty=(report_type == 'gstr2'))
 
         return tables
 
@@ -348,13 +350,140 @@ class GstrDynamicReport(models.TransientModel):
             'uncertain': 0,
         })
 
+        moves_by_cat = res.pop('_moves_by_cat', {})
+
         # Fetch Excel detailed tables from texbyte_gstr
         try:
             res['tables'] = self.get_excel_tables(report_type, date_from, date_to)
         except Exception as e:
             _logger.error("Error fetching excel tables in get_report_data: %s", e)
             res['tables'] = []
+
+        if report_type == 'gstr2' and moves_by_cat:
+            self._fill_empty_gstr2_tables(res['tables'], moves_by_cat, company)
+
         return res
+
+    def _fill_empty_gstr2_tables(self, tables, moves_by_cat, company):
+        """Populate GSTR2 tables from account.move when summary found bills that Excel skipped (e.g., 0% tax or non-overseas treatment)."""
+        table_map = {t['sheet_code']: t for t in tables}
+        for cat, cat_moves in moves_by_cat.items():
+            tbl = table_map.get(cat)
+            if not cat_moves or not tbl or tbl.get('row_count', 0) > 0:
+                continue
+            rows = []
+            for m in cat_moves:
+                igst, cgst, sgst, cess = self._get_tax_breakup(m)
+                sign = -1.0 if m.move_type == 'in_refund' else 1.0
+                pos = m.partner_id.state_id.name if m.partner_id.state_id else (company.state_id.name or '')
+                rows.append([
+                    m.ref or m.name or '',
+                    self._format_date_tally(m.invoice_date),
+                    m.partner_id.name or '',
+                    m.partner_id.vat or '',
+                    pos,
+                    f"{m.amount_untaxed * sign:,.2f}",
+                    f"{igst * sign:,.2f}",
+                    f"{cgst * sign:,.2f}",
+                    f"{sgst * sign:,.2f}",
+                    f"{cess * sign:,.2f}",
+                    f"{m.amount_total * sign:,.2f}",
+                ])
+            tbl['headers'] = [
+                'Bill / Reference No.', 'Bill Date', 'Supplier Name', 'GSTIN',
+                'Place of Supply', 'Taxable Value', 'IGST', 'CGST', 'SGST', 'Cess', 'Total Value',
+            ]
+            tbl['rows'] = rows
+            tbl['row_count'] = len(rows)
+            tbl['row_move_ids'] = cat_moves.ids
+
+    @api.model
+    def open_row_record(self, report_type, headers, row, date_from=None, date_to=None, move_id=False):
+        """Open the matching account.move form (or list) when a detail table row is clicked."""
+        Move = self.env['account.move']
+        if move_id:
+            moves = Move.browse(int(move_id)).exists()
+        else:
+            headers = headers or []
+            row = row or []
+            header_map = {str(h).strip().lower(): idx for idx, h in enumerate(headers)}
+
+            doc_no = ''
+            for key in (
+                'bill / reference no.',
+                'revised invoice number',
+                'invoice number',
+                'invoice number of reg recipient',
+                'revised note/refund voucher number',
+                'note/refund voucher number',
+                'note/voucher number',
+                'bill of entry number',
+            ):
+                idx = header_map.get(key)
+                if idx is not None and idx < len(row):
+                    val = str(row[idx] or '').strip()
+                    if val:
+                        doc_no = val
+                        break
+
+            if not doc_no:
+                return False
+
+            gstin = ''
+            for h_lower, idx in header_map.items():
+                if 'gstin' in h_lower and idx < len(row):
+                    val = str(row[idx] or '').strip()
+                    if val:
+                        gstin = val
+                        break
+
+            move_types = ('in_invoice', 'in_refund', 'entry') if report_type == 'gstr2' else (
+                ('out_invoice', 'out_refund', 'entry') if report_type == 'gstr1'
+                else ('out_invoice', 'out_refund', 'in_invoice', 'in_refund', 'entry')
+            )
+            base_domain = [
+                ('company_id', '=', self.env.company.id),
+                ('move_type', 'in', move_types),
+                ('state', '!=', 'cancel'),
+                '|', ('name', '=', doc_no), ('ref', '=', doc_no),
+            ]
+            moves = Move.search(base_domain)
+            if len(moves) > 1 and date_from and date_to:
+                dated = moves.filtered(
+                    lambda m: (m.invoice_date and str(m.invoice_date) >= str(date_from) and str(m.invoice_date) <= str(date_to))
+                    or (m.date and str(m.date) >= str(date_from) and str(m.date) <= str(date_to))
+                )
+                if dated:
+                    moves = dated
+            if len(moves) > 1 and gstin:
+                by_gstin = moves.filtered(
+                    lambda m: (m.partner_id.vat or '').strip() == gstin
+                    or any((p.vat or '').strip() == gstin for p in m.line_ids.mapped('partner_id'))
+                )
+                if by_gstin:
+                    moves = by_gstin
+
+        if not moves:
+            return False
+        if len(moves) == 1:
+            return {
+                'type': 'ir.actions.act_window',
+                'name': moves.display_name,
+                'res_model': 'account.move',
+                'res_id': moves.id,
+                'view_mode': 'form',
+                'views': [[False, 'form']],
+                'target': 'current',
+            }
+        return {
+            'type': 'ir.actions.act_window',
+            'name': 'Matching Entries',
+            'res_model': 'account.move',
+            'domain': [('id', 'in', moves.ids)],
+            'view_mode': 'list,form',
+            'views': [[False, 'list'], [False, 'form']],
+            'target': 'current',
+        }
 
     def _get_tax_breakup(self, move):
         """Calculate tax breakup (IGST, CGST, SGST, Cess) for a given account.move."""
@@ -538,16 +667,17 @@ class GstrDynamicReport(models.TransientModel):
         ])
 
         section_defs = [
-            ('3 - Inward Supplies from Registered Taxpayers (B2B)', 'b2b'),
-            ('4A - Inward Supplies from Unregistered Taxpayers (B2BUR)', 'b2bur'),
-            ('4B - Import of Services (IMPS)', 'imps'),
-            ('5 - Import of Goods (IMPG)', 'impg'),
-            ('4C - Credit / Debit Notes for Registered Taxpayers (CDNR)', 'cdnr'),
-            ('4D - Credit / Debit Notes for Unregistered Taxpayers (CDNUR)', 'cdnur'),
-            ('13 - HSN Summary of Inward Supplies', 'hsn'),
+            (1, '3 - Inward Supplies from Registered Taxpayers (B2B)', 'b2b', 'b2b'),
+            (2, '4A - Inward Supplies from Unregistered Taxpayers (B2BUR)', 'b2bur', 'b2bur'),
+            (3, '4B - Import of Services (IMPS)', 'imps', 'imps'),
+            (4, '5 - Import of Goods (IMPG)', 'impg', 'impg'),
+            (5, '4C - Credit / Debit Notes for Registered Taxpayers (CDNR)', 'cdnr', 'cdnr'),
+            (6, '4D - Credit / Debit Notes for Unregistered Taxpayers (CDNUR)', 'cdnur', 'cdnur'),
+            (7, '13 - HSN Summary of Inward Supplies', 'hsn', 'hsnsum'),
         ]
 
-        buckets = {key: {'count': 0, 'taxable': 0.0, 'igst': 0.0, 'cgst': 0.0, 'sgst': 0.0, 'cess': 0.0, 'total': 0.0} for _, key in section_defs}
+        buckets = {key: {'count': 0, 'taxable': 0.0, 'igst': 0.0, 'cgst': 0.0, 'sgst': 0.0, 'cess': 0.0, 'total': 0.0} for _, _, key, _ in section_defs}
+        moves_by_cat = {key: self.env['account.move'] for _, _, key, _ in section_defs}
 
         for move in moves:
             partner = move.partner_id
@@ -567,7 +697,11 @@ class GstrDynamicReport(models.TransientModel):
             if is_refund:
                 cat = 'cdnr' if has_gstin else 'cdnur'
             elif is_overseas:
-                cat = 'impg'
+                prod_lines = move.invoice_line_ids.filtered(lambda l: l.product_id)
+                if prod_lines and all(l.product_id.type == 'service' for l in prod_lines):
+                    cat = 'imps'
+                else:
+                    cat = 'impg'
             elif has_gstin:
                 cat = 'b2b'
             else:
@@ -581,6 +715,7 @@ class GstrDynamicReport(models.TransientModel):
             b['sgst'] += sgst
             b['cess'] += cess
             b['total'] += total
+            moves_by_cat[cat] |= move
 
         sections = []
         tot_count = 0
@@ -589,19 +724,26 @@ class GstrDynamicReport(models.TransientModel):
         tot_cgst = 0.0
         tot_sgst = 0.0
         tot_cess = 0.0
+        tot_tax_amount = 0.0
         tot_value = 0.0
 
-        for label, key in section_defs:
+        for sr_no, label, key, sheet_code in section_defs:
             b = buckets[key]
+            tax_amt = round(b['igst'] + b['cgst'] + b['sgst'] + b['cess'], 2)
+            inv_amt = round(b['total'], 2)
             sections.append({
+                'sr_no': sr_no,
                 'section': label,
+                'sheet_code': sheet_code,
                 'doc_count': b['count'],
                 'taxable_value': round(b['taxable'], 2),
                 'igst': round(b['igst'], 2),
                 'cgst': round(b['cgst'], 2),
                 'sgst': round(b['sgst'], 2),
                 'cess': round(b['cess'], 2),
-                'total_value': round(b['total'], 2),
+                'tax_amount': tax_amt,
+                'invoice_amount': inv_amt,
+                'total_value': inv_amt,
             })
             tot_count += b['count']
             tot_taxable += b['taxable']
@@ -609,6 +751,7 @@ class GstrDynamicReport(models.TransientModel):
             tot_cgst += b['cgst']
             tot_sgst += b['sgst']
             tot_cess += b['cess']
+            tot_tax_amount += tax_amt
             tot_value += b['total']
 
         return {
@@ -621,8 +764,11 @@ class GstrDynamicReport(models.TransientModel):
                 'cgst': round(tot_cgst, 2),
                 'sgst': round(tot_sgst, 2),
                 'cess': round(tot_cess, 2),
+                'tax_amount': round(tot_tax_amount, 2),
+                'invoice_amount': round(tot_value, 2),
                 'total_value': round(tot_value, 2),
-            }
+            },
+            '_moves_by_cat': moves_by_cat,
         }
 
     def _get_gstr3b_data(self, date_from, date_to, company):
@@ -923,8 +1069,9 @@ class GstrDynamicReportPdf(models.AbstractModel):
                 totals[k + '_display'] = ""
         totals['doc_count_display'] = str(totals.get('doc_count')) if totals.get('doc_count') else ""
 
-        # 2. Detailed Tables from the generated Excel report
-        tables = summary.get('tables') or report_obj.get_excel_tables(report_type, date_from, date_to)
+        # 2. Detailed Tables from the generated Excel report (non-empty only for PDF)
+        all_tables = summary.get('tables') or report_obj.get_excel_tables(report_type, date_from, date_to)
+        tables = [t for t in all_tables if t.get('row_count', 0) > 0]
 
         return {
             'doc_ids': docids,

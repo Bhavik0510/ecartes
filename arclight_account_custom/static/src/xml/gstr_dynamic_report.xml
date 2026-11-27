@@ -83,8 +83,8 @@
                 </button>
 
                 <!-- Sheet Tabs from Excel -->
-                <t t-if="state.tables and state.tables.length > 0">
-                    <t t-foreach="state.tables" t-as="tbl" t-key="tbl.sheet_code">
+                <t t-if="visibleTabTables.length > 0">
+                    <t t-foreach="visibleTabTables" t-as="tbl" t-key="tbl.sheet_code">
                         <button type="button"
                                 class="btn btn-sm"
                                 t-att-class="state.active_tab === tbl.sheet_code ? 'btn-primary active fw-bold shadow-sm' : 'btn-outline-secondary'"
@@ -99,12 +99,14 @@
                     </t>
 
                     <!-- All Sheets View -->
-                    <button type="button"
-                            class="btn btn-sm"
-                            t-att-class="state.active_tab === 'all' ? 'btn-dark active fw-bold shadow-sm' : 'btn-outline-secondary'"
-                            t-on-click="() => this.setActiveTab('all')">
-                        <i class="fa fa-bars me-1"/> All Sheets (<t t-esc="state.tables.length"/>)
-                    </button>
+                    <t t-if="nonEmptyTables.length > 0">
+                        <button type="button"
+                                class="btn btn-sm"
+                                t-att-class="state.active_tab === 'all' ? 'btn-dark active fw-bold shadow-sm' : 'btn-outline-secondary'"
+                                t-on-click="() => this.setActiveTab('all')">
+                            <i class="fa fa-bars me-1"/> All Sheets (<t t-esc="nonEmptyTables.length"/>)
+                        </button>
+                    </t>
                 </t>
             </div>
 
@@ -297,11 +299,11 @@
 
                                         <!-- BOTTOM SECTIONS (HSN/SAC Summary & Document Summary) -->
                                         <tr style="border-bottom: 1px solid #f0f0f0; cursor: pointer; transition: background-color 0.15s ease;"
-                                            t-on-click="() => this.openSheet('hsn.b2b')">
+                                            t-on-click="() => this.openHsnSheet()">
                                             <td></td>
                                             <td colspan="9" style="padding: 7px 10px; font-weight: 500; color: #212529;">
                                                 HSN/SAC Summary - 12
-                                                <t t-if="hasTable('hsn.b2b') or hasTable('hsn')">
+                                                <t t-if="hasTable('hsn.b2b') or hasTable('hsnsum') or hasTable('hsn')">
                                                     <span class="badge bg-light text-primary border ms-2" style="font-size: 10px;">
                                                         <i class="fa fa-folder-open-o me-1"/>View HSN Details
                                                     </span>
@@ -383,7 +385,8 @@
                                     <tbody>
                                         <t t-if="filtered.length > 0">
                                             <t t-foreach="filtered" t-as="row" t-key="row_index">
-                                                <tr style="border-bottom: 1px solid #dee2e6;">
+                                                <tr t-att-style="isRowClickable(activeTable, row) ? 'border-bottom: 1px solid #dee2e6; cursor: pointer;' : 'border-bottom: 1px solid #dee2e6;'"
+                                                    t-on-click="() => this.onTableRowClick(activeTable, row)">
                                                     <td style="text-align: center; color: #888; font-size: 10px; background-color: #fbfbfb;">
                                                         <t t-esc="row_index + 1"/>
                                                     </td>
@@ -398,7 +401,12 @@
                                         <t t-else="">
                                             <tr>
                                                 <td t-att-colspan="activeTable.headers.length + 1" class="text-center text-muted py-5">
-                                                    No records matching search query "<t t-esc="state.search_query"/>"
+                                                    <t t-if="state.search_query">
+                                                        No records matching search query "<t t-esc="state.search_query"/>"
+                                                    </t>
+                                                    <t t-else="">
+                                                        No records found in this section for the selected period.
+                                                    </t>
                                                 </td>
                                             </tr>
                                         </t>
@@ -412,7 +420,7 @@
                 <!-- TAB 3: ALL SHEETS VIEW -->
                 <t t-elif="state.active_tab === 'all'">
                     <div class="p-3">
-                        <t t-foreach="state.tables" t-as="sheetTable" t-key="sheetTable.sheet_code">
+                        <t t-foreach="nonEmptyTables" t-as="sheetTable" t-key="sheetTable.sheet_code">
                             <div class="card shadow-sm mb-4">
                                 <div class="card-header bg-dark text-white d-flex justify-content-between align-items-center py-2">
                                     <h6 class="mb-0 fw-bold">
@@ -436,7 +444,8 @@
                                         </thead>
                                         <tbody>
                                             <t t-foreach="sheetTable.rows" t-as="row" t-key="row_index">
-                                                <tr style="border-bottom: 1px solid #dee2e6;">
+                                                <tr t-att-style="isRowClickable(sheetTable, row) ? 'border-bottom: 1px solid #dee2e6; cursor: pointer;' : 'border-bottom: 1px solid #dee2e6;'"
+                                                    t-on-click="() => this.onTableRowClick(sheetTable, row)">
                                                     <td style="text-align: center; color: #888; font-size: 10px;">
                                                         <t t-esc="row_index + 1"/>
                                                     </td>
