@@ -155,6 +155,8 @@ export class GstrDynamicReport extends Component {
             "revised note/refund voucher number",
             "note/refund voucher number",
             "note/voucher number",
+            "revised note number",
+            "note number",
             "bill of entry number",
         ];
         const lowerHeaders = table.headers.map(h => String(h || "").trim().toLowerCase());

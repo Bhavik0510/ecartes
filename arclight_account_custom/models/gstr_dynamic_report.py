@@ -286,8 +286,8 @@ class GstrDynamicReport(models.TransientModel):
             current_rows.append(row)
             i += 1
 
-        if current_rows or (report_type == 'gstr2' and current_headers):
-            save_table(allow_empty=(report_type == 'gstr2'))
+        if current_rows or (report_type in ('gstr1', 'gstr2') and current_headers):
+            save_table(allow_empty=(report_type in ('gstr1', 'gstr2')))
 
         return tables
 
@@ -351,6 +351,7 @@ class GstrDynamicReport(models.TransientModel):
         })
 
         moves_by_cat = res.pop('_moves_by_cat', {})
+        extra_tables = res.pop('_extra_tables', [])
 
         # Fetch Excel detailed tables from texbyte_gstr
         try:
@@ -359,43 +360,69 @@ class GstrDynamicReport(models.TransientModel):
             _logger.error("Error fetching excel tables in get_report_data: %s", e)
             res['tables'] = []
 
-        if report_type == 'gstr2' and moves_by_cat:
-            self._fill_empty_gstr2_tables(res['tables'], moves_by_cat, company)
+        if report_type in ('gstr1', 'gstr2') and moves_by_cat:
+            self._fill_empty_gstr_tables(res['tables'], moves_by_cat, company, is_inward=(report_type == 'gstr2'))
+
+        if extra_tables:
+            existing_codes = {t['sheet_code'] for t in res['tables']}
+            for tbl in extra_tables:
+                if tbl['sheet_code'] not in existing_codes:
+                    res['tables'].append(tbl)
 
         return res
 
-    def _fill_empty_gstr2_tables(self, tables, moves_by_cat, company):
-        """Populate GSTR2 tables from account.move when summary found bills that Excel skipped (e.g., 0% tax or non-overseas treatment)."""
+    def _build_move_table_rows(self, moves, company, is_inward=True):
+        """Build standardized detail table headers, formatted rows, and move IDs from account.move records."""
+        headers = [
+            'Bill / Reference No.' if is_inward else 'Invoice Number',
+            'Bill Date' if is_inward else 'Invoice Date',
+            'Supplier Name' if is_inward else 'Customer Name',
+            'GSTIN',
+            'Place of Supply',
+            'Taxable Value',
+            'IGST',
+            'CGST',
+            'SGST',
+            'Cess',
+            'Total Value',
+        ]
+        rows = []
+        for m in moves:
+            igst, cgst, sgst, cess = self._get_tax_breakup(m)
+            sign = -1.0 if m.move_type in ('in_refund', 'out_refund') else 1.0
+            pos = (
+                m.l10n_in_state_id.name
+                if 'l10n_in_state_id' in m._fields and m.l10n_in_state_id
+                else (m.partner_id.state_id.name if m.partner_id.state_id else (company.state_id.name or ''))
+            )
+            doc_no = (m.ref or m.name or '') if is_inward else (m.name or m.ref or '')
+            rows.append([
+                doc_no,
+                self._format_date_tally(m.invoice_date or m.date),
+                m.partner_id.name or '',
+                m.partner_id.vat or '',
+                pos,
+                f"{m.amount_untaxed * sign:,.2f}",
+                f"{igst * sign:,.2f}",
+                f"{cgst * sign:,.2f}",
+                f"{sgst * sign:,.2f}",
+                f"{cess * sign:,.2f}",
+                f"{m.amount_total * sign:,.2f}",
+            ])
+        return headers, rows, moves.ids
+
+    def _fill_empty_gstr_tables(self, tables, moves_by_cat, company, is_inward=True):
+        """Populate GSTR1/GSTR2 tables from account.move when summary found bills/invoices that Excel skipped."""
         table_map = {t['sheet_code']: t for t in tables}
         for cat, cat_moves in moves_by_cat.items():
             tbl = table_map.get(cat)
             if not cat_moves or not tbl or tbl.get('row_count', 0) > 0:
                 continue
-            rows = []
-            for m in cat_moves:
-                igst, cgst, sgst, cess = self._get_tax_breakup(m)
-                sign = -1.0 if m.move_type == 'in_refund' else 1.0
-                pos = m.partner_id.state_id.name if m.partner_id.state_id else (company.state_id.name or '')
-                rows.append([
-                    m.ref or m.name or '',
-                    self._format_date_tally(m.invoice_date),
-                    m.partner_id.name or '',
-                    m.partner_id.vat or '',
-                    pos,
-                    f"{m.amount_untaxed * sign:,.2f}",
-                    f"{igst * sign:,.2f}",
-                    f"{cgst * sign:,.2f}",
-                    f"{sgst * sign:,.2f}",
-                    f"{cess * sign:,.2f}",
-                    f"{m.amount_total * sign:,.2f}",
-                ])
-            tbl['headers'] = [
-                'Bill / Reference No.', 'Bill Date', 'Supplier Name', 'GSTIN',
-                'Place of Supply', 'Taxable Value', 'IGST', 'CGST', 'SGST', 'Cess', 'Total Value',
-            ]
+            headers, rows, move_ids = self._build_move_table_rows(cat_moves, company, is_inward=is_inward)
+            tbl['headers'] = headers
             tbl['rows'] = rows
             tbl['row_count'] = len(rows)
-            tbl['row_move_ids'] = cat_moves.ids
+            tbl['row_move_ids'] = move_ids
 
     @api.model
     def open_row_record(self, report_type, headers, row, date_from=None, date_to=None, move_id=False):
@@ -417,6 +444,8 @@ class GstrDynamicReport(models.TransientModel):
                 'revised note/refund voucher number',
                 'note/refund voucher number',
                 'note/voucher number',
+                'revised note number',
+                'note number',
                 'bill of entry number',
             ):
                 idx = header_map.get(key)
@@ -431,7 +460,7 @@ class GstrDynamicReport(models.TransientModel):
 
             gstin = ''
             for h_lower, idx in header_map.items():
-                if 'gstin' in h_lower and idx < len(row):
+                if 'gstin' in h_lower and 'e-commerce' not in h_lower and idx < len(row):
                     val = str(row[idx] or '').strip()
                     if val:
                         gstin = val
@@ -541,6 +570,7 @@ class GstrDynamicReport(models.TransientModel):
         ]
 
         buckets = {key: {'count': 0, 'taxable': 0.0, 'igst': 0.0, 'cgst': 0.0, 'sgst': 0.0, 'cess': 0.0, 'total': 0.0} for _, _, key in section_defs}
+        moves_by_cat = {key: self.env['account.move'] for _, _, key in section_defs}
 
         company_state = company.state_id
 
@@ -586,6 +616,7 @@ class GstrDynamicReport(models.TransientModel):
             b['sgst'] += sgst
             b['cess'] += cess
             b['total'] += total
+            moves_by_cat[cat] |= move
 
         sections = []
         tot_count = 0
@@ -644,6 +675,7 @@ class GstrDynamicReport(models.TransientModel):
             'totals': totals,
             'company_gstin': company.vat or '',
             'period_display': period_display,
+            '_moves_by_cat': moves_by_cat,
         }
 
     def _get_gstr2_data(self, date_from, date_to, company):
@@ -715,6 +747,7 @@ class GstrDynamicReport(models.TransientModel):
             b['sgst'] += sgst
             b['cess'] += cess
             b['total'] += total
+            moves_by_cat[cat] |= move
             moves_by_cat[cat] |= move
 
         sections = []
@@ -826,89 +859,78 @@ class GstrDynamicReport(models.TransientModel):
             itc_sgst += s * sign
             itc_cess += cs * sign
 
-        sections = [
-            {
-                'section': '3.1(a) Outward Taxable Supplies (other than zero rated, nil rated, exempted)',
-                'taxable_value': round(out_taxable, 2),
-                'igst': round(out_igst, 2),
-                'cgst': round(out_cgst, 2),
-                'sgst': round(out_sgst, 2),
-                'cess': round(out_cess, 2),
-                'total_value': round(out_igst + out_cgst + out_sgst + out_cess, 2),
-            },
-            {
-                'section': '3.1(b) Outward Taxable Supplies (zero rated / Export)',
-                'taxable_value': 0.0,
-                'igst': 0.0,
-                'cgst': 0.0,
-                'sgst': 0.0,
-                'cess': 0.0,
-                'total_value': 0.0,
-            },
-            {
-                'section': '3.1(c) Other Outward Supplies (nil rated, exempted)',
-                'taxable_value': 0.0,
-                'igst': 0.0,
-                'cgst': 0.0,
-                'sgst': 0.0,
-                'cess': 0.0,
-                'total_value': 0.0,
-            },
-            {
-                'section': '3.1(d) Inward Supplies (liable to reverse charge)',
-                'taxable_value': 0.0,
-                'igst': 0.0,
-                'cgst': 0.0,
-                'sgst': 0.0,
-                'cess': 0.0,
-                'total_value': 0.0,
-            },
-            {
-                'section': '4(A) Eligible ITC - Inward Supplies from Registered Suppliers',
-                'taxable_value': round(itc_taxable, 2),
-                'igst': round(itc_igst, 2),
-                'cgst': round(itc_cgst, 2),
-                'sgst': round(itc_sgst, 2),
-                'cess': round(itc_cess, 2),
-                'total_value': round(itc_igst + itc_cgst + itc_sgst + itc_cess, 2),
-            },
-            {
-                'section': '4(B) ITC Reversed / Ineligible',
-                'taxable_value': 0.0,
-                'igst': 0.0,
-                'cgst': 0.0,
-                'sgst': 0.0,
-                'cess': 0.0,
-                'total_value': 0.0,
-            },
-            {
-                'section': '4(C) Net ITC Available (4A - 4B)',
-                'taxable_value': round(itc_taxable, 2),
-                'igst': round(itc_igst, 2),
-                'cgst': round(itc_cgst, 2),
-                'sgst': round(itc_sgst, 2),
-                'cess': round(itc_cess, 2),
-                'total_value': round(itc_igst + itc_cgst + itc_sgst + itc_cess, 2),
-            },
+        out_tax_total = round(out_igst + out_cgst + out_sgst + out_cess, 2)
+        out_inv_total = round(sum(m.amount_total * (-1.0 if m.move_type == 'out_refund' else 1.0) for m in out_moves), 2)
+        itc_tax_total = round(itc_igst + itc_cgst + itc_sgst + itc_cess, 2)
+        itc_inv_total = round(sum(m.amount_total * (-1.0 if m.move_type == 'in_refund' else 1.0) for m in in_moves), 2)
+
+        section_specs = [
+            (1, '3.1(a) Outward Taxable Supplies (other than zero rated, nil rated, exempted)', '3.1a',
+             out_moves, False, out_taxable, out_igst, out_cgst, out_sgst, out_cess, out_tax_total, out_inv_total),
+            (2, '3.1(b) Outward Taxable Supplies (zero rated / Export)', '3.1b',
+             out_moves.browse(), False, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            (3, '3.1(c) Other Outward Supplies (nil rated, exempted)', '3.1c',
+             out_moves.browse(), False, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            (4, '3.1(d) Inward Supplies (liable to reverse charge)', '3.1d',
+             in_moves.browse(), True, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            (5, '4(A) Eligible ITC - Inward Supplies from Registered Suppliers', '4a',
+             in_moves, True, itc_taxable, itc_igst, itc_cgst, itc_sgst, itc_cess, itc_tax_total, itc_inv_total),
+            (6, '4(B) ITC Reversed / Ineligible', '4b',
+             in_moves.browse(), True, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            (7, '4(C) Net ITC Available (4A - 4B)', '4c',
+             in_moves, True, itc_taxable, itc_igst, itc_cgst, itc_sgst, itc_cess, itc_tax_total, itc_inv_total),
         ]
+
+        sections = []
+        extra_tables = []
+        for sr_no, label, sheet_code, sec_moves, is_inward, taxable, igst, cgst, sgst, cess, tax_amt, inv_amt in section_specs:
+            sections.append({
+                'sr_no': sr_no,
+                'section': label,
+                'sheet_code': sheet_code,
+                'doc_count': len(sec_moves),
+                'taxable_value': round(taxable, 2),
+                'igst': round(igst, 2),
+                'cgst': round(cgst, 2),
+                'sgst': round(sgst, 2),
+                'cess': round(cess, 2),
+                'tax_amount': tax_amt,
+                'invoice_amount': inv_amt,
+                'total_value': tax_amt,
+            })
+            t_headers, t_rows, t_move_ids = self._build_move_table_rows(sec_moves, company, is_inward=is_inward)
+            extra_tables.append({
+                'sheet_code': sheet_code,
+                'title': label,
+                'headers': t_headers,
+                'rows': t_rows,
+                'row_count': len(t_rows),
+                'row_move_ids': t_move_ids,
+            })
 
         tot_taxable = out_taxable + itc_taxable
         tot_igst = out_igst + itc_igst
         tot_cgst = out_cgst + itc_cgst
         tot_sgst = out_sgst + itc_sgst
         tot_cess = out_cess + itc_cess
+        tot_tax_amount = round(tot_igst + tot_cgst + tot_sgst + tot_cess, 2)
+        tot_invoice_amount = round(out_inv_total + itc_inv_total, 2)
 
         return {
             'headers': headers,
             'sections': sections,
             'totals': {
+                'doc_count': len(out_moves) + len(in_moves),
                 'taxable_value': round(tot_taxable, 2),
                 'igst': round(tot_igst, 2),
                 'cgst': round(tot_cgst, 2),
                 'sgst': round(tot_sgst, 2),
                 'cess': round(tot_cess, 2),
-                'total_value': round(tot_igst + tot_cgst + tot_sgst + tot_cess, 2),
-            }
+                'tax_amount': tot_tax_amount,
+                'invoice_amount': tot_invoice_amount,
+                'total_value': tot_tax_amount,
+            },
+            '_extra_tables': extra_tables,
         }
 
     def _get_gstr9_data(self, date_from, date_to, company):

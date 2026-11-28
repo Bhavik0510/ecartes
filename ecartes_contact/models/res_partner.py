@@ -49,20 +49,61 @@ class ResPartner(models.Model):
     # billing_country = fields.Many2one("res.country","Billing Country" ,required=True)
     # shipping_country = fields.Many2one("res.country","Shipping Country",required=True)
 
-    def _default_company_account(self, company, code, fallback_type):
-        """Return company-scoped account matching code, falling back to account_type."""
+    def _default_company_account(self, company, code, fallback_type, own_exact_names=(), preferred_names=(), current_val=False):
+        """Return company-scoped account prioritizing company's own code/Sundry/exact-name accounts."""
         Account = self.env['account.account']
-        account = Account.search([
-            ('code', '=', code),
+        own_base = [
+            ('deprecated', '=', False),
             ('company_ids', 'in', [company.id]),
-        ], limit=1)
-        if not account:
-            account = Account.search([
-                ('account_type', '=', fallback_type),
-                ('deprecated', '=', False),
-                ('company_ids', 'in', [company.id]),
-            ], limit=1)
-        return account
+        ]
+        own_typed = own_base + [('account_type', '=', fallback_type)]
+        hierarchy_typed = [
+            ('account_type', '=', fallback_type),
+            ('deprecated', '=', False),
+            ('company_ids', 'parent_of', company.id),
+        ]
+        sundry_kw = preferred_names[0] if preferred_names else False
+
+        # 1. Company's own exact code (e.g. 1024 / 2022) or typed Sundry Debtors / Creditors (e.g. 1024M)
+        account = Account.search(own_typed + [('code', '=', code)], limit=1)
+        if account:
+            return account
+        if sundry_kw:
+            account = Account.search(own_typed + [('name', 'ilike', sundry_kw)], limit=1)
+            if account:
+                return account
+
+        # 2. Company's own exact account names (e.g. 1023B/1023JK/1023M Sundry Debtors, 2021B/2021JK Sundry Creditors, or own Creditors)
+        for exact_name in own_exact_names:
+            account = Account.search(own_typed + [('name', '=ilike', exact_name)], limit=1)
+            if account:
+                return account
+            account = Account.search(own_base + [('name', '=ilike', exact_name)], limit=1)
+            if account:
+                return account
+
+        # 3. Parent/branch hierarchy exact code or Sundry name
+        account = Account.search(hierarchy_typed + [('code', '=', code)], limit=1)
+        if account:
+            return account
+        if sundry_kw:
+            account = Account.search(hierarchy_typed + [('name', 'ilike', sundry_kw)], limit=1)
+            if account:
+                return account
+
+        # 4. Existing ir.default only when no company-specific account matched
+        if current_val:
+            current_account = Account.browse(current_val).exists()
+            if current_account and not current_account.deprecated and current_account.account_type == fallback_type:
+                return current_account
+
+        # 5. Remaining name fallbacks
+        for domain in (own_typed, hierarchy_typed):
+            for name_kw in preferred_names[1:]:
+                account = Account.search(domain + [('name', 'ilike', name_kw)], limit=1)
+                if account:
+                    return account
+        return Account.search(hierarchy_typed, limit=1)
 
     def _default_company_location(self, company, xml_id=None, domain=None):
         """Return default stock location for the given company."""
@@ -85,19 +126,31 @@ class ResPartner(models.Model):
             values['user_id'] = self.env.user.id
 
         company = self.env.company
-        company_name = company.name or '' if company else ''
-        if company and ('Ecartes' in company_name or 'Salvonic' in company_name):
+        if company:
             if 'property_account_receivable_id' in default_fields:
-                rec_account = self._default_company_account(company, '1024', 'asset_receivable')
+                rec_account = self._default_company_account(
+                    company,
+                    '1024',
+                    'asset_receivable',
+                    own_exact_names=('Sundry Debtors',),
+                    preferred_names=('sundry debtor', 'debtor', 'trade receivable', 'receivable'),
+                    current_val=values.get('property_account_receivable_id'),
+                )
                 if rec_account:
                     values['property_account_receivable_id'] = rec_account.id
 
             if 'property_account_payable_id' in default_fields:
-                pay_account = self._default_company_account(company, '2022', 'liability_payable')
+                pay_account = self._default_company_account(
+                    company,
+                    '2022',
+                    'liability_payable',
+                    own_exact_names=('Sundry Creditors', 'Creditors'),
+                    preferred_names=('sundry creditor', 'creditor', 'trade payable', 'account payable'),
+                    current_val=values.get('property_account_payable_id'),
+                )
                 if pay_account:
                     values['property_account_payable_id'] = pay_account.id
 
-        if company and 'Salvonic' in company_name:
             if 'property_stock_customer' in default_fields and not values.get('property_stock_customer'):
                 cust_loc = self._default_company_location(
                     company, xml_id='stock.stock_location_customers', domain=[('usage', '=', 'customer')]
