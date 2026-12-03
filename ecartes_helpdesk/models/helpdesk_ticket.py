@@ -41,3 +41,22 @@ class HelpdeskTicket(models.Model):
     def _onchange_product_id(self):
         if self.product_id:
             self.tracking = self.product_id.tracking
+
+    def _with_async_mail_context(self):
+        """Queue ticket notification emails instead of sending inline in HTTP requests."""
+        if "mail_notify_force_send" not in self.env.context:
+            return self.with_context(mail_notify_force_send=False)
+        return self
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        return super(HelpdeskTicket, self._with_async_mail_context()).create(vals_list)
+
+    def write(self, vals):
+        return super(HelpdeskTicket, self._with_async_mail_context()).write(vals)
+
+    def _track_template(self, tracking):
+        res = super()._track_template(tracking)
+        for _template, post_kwargs in res.values():
+            post_kwargs.setdefault("force_send", False)
+        return res
